@@ -1,6 +1,6 @@
 # Comedouro — Alimentador de Pets com Porta RFID
 
-Sistema de comedouro automatizado para gatos, com porta controlada por servo e leitora RFID serial FDX-B de 134,2 kHz. Apenas a tag da **Snow** abre a porta; qualquer outra tag cadastrada ou desconhecida fecha a porta.
+Sistema de comedouro automatizado para gatos, com porta controlada por servo, sensor PIR e leitora RFID serial FDX-B de 134,2 kHz.
 
 ---
 
@@ -8,14 +8,16 @@ Sistema de comedouro automatizado para gatos, com porta controlada por servo e l
 
 | Tag detectada | Ação |
 |---|---|
-| **Snow** (`900200000014659`) | Abre a porta (servo → 105°) |
-| **Lilith** (`900200000014611`) | Fecha a porta (servo → 0°) |
-| **Sophie** (`900200000014691`) | Fecha a porta (servo → 0°) |
-| **Tag desconhecida** | Fecha a porta (servo → 0°) |
+| **Snow** (`900200000014659`), lida com a porta aberta | Mantém a porta aberta por até 4 minutos desde a leitura |
+| **Lilith** (`900200000014611`), lida com a porta aberta | Fecha a porta e bloqueia abertura por movimento por 2 minutos |
+| **Sophie** (`900200000014691`), lida com a porta aberta | Fecha a porta e bloqueia abertura por movimento por 2 minutos |
+| **Movimento detectado pelo PIR** | Abre/ mantém aberta por 2 minutos desde a detecção |
 
 ### Regras de operação
 
 - A porta inicia **fechada** (0°) ao ligar o Arduino.
+- O PIR está no pino **D4** e considera nível `HIGH` como movimento. Cada transição para `HIGH` inicia ou renova o prazo de abertura de 2 minutos; um sinal que permanece `HIGH` conta como uma única detecção.
+- O RFID só é processado enquanto a porta estiver aberta. Uma leitura da Snow estende o prazo de abertura para 4 minutos; Lilith ou Sophie fecham e bloqueiam reabertura pelo PIR durante 2 minutos. Após o bloqueio, um novo movimento pode abrir a porta.
 - O movimento do servo é **suave e gradual** (2° a cada 20 ms), sem travar o loop principal.
 - Leituras RFID repetidas da **mesma tag** são ignoradas por **3 segundos** (debounce), evitando abertura/fechamento em loop.
 - Se a porta **já está na posição desejada** (aberta ou fechada), uma nova leitura da mesma tag **não aciona o servo** — evita micro-movimentos ao reaproximar a tag.
@@ -85,6 +87,7 @@ Módulo GND ──→ GND da leitora RFID
 | **D2** | TX da leitora RFID | Recepção via `SoftwareSerial` (`RFID_RX_PIN`) |
 | **D3** | — | Reservado pelo `SoftwareSerial` (`RFID_TX_PIN`); não utilizado, mas obrigatório |
 | **D10** | Sinal (fio laranja/amarelo) do Servo MG90S | Controle PWM do servo |
+| **D4** | Saída digital do sensor PIR | Detecção ativa em nível HIGH |
 | **D13** | LED integrado (`LED_BUILTIN`) | Indicador de leitura RFID processada; D13 no Nano V3 |
 
 ### Diagrama ASCII completo
@@ -99,6 +102,7 @@ Fonte 12 V / 3 A ──P4──► Módulo de alimentação
                                        └──► RFID GND
 
 Nano D2  ◄──── RFID TX
+Nano D4  ◄──── PIR OUT (HIGH ao detectar movimento)
 Nano D10 ─────► Servo SIG (laranja/amarelo)
 Nano D13 ─────► LED integrado
 ```
@@ -114,7 +118,9 @@ O firmware é organizado em funções modulares com responsabilidades bem defini
 ```cpp
 void loop() {
     updateServoPosition();  // Movimento gradual do servo
-    pollRfid();             // Leitura não-bloqueante do RFID
+    updatePir();            // Detecta movimento e renova o prazo de abertura
+    updateDoorTimer();      // Fecha ao vencer o temporizador
+    if (doorOpen) pollRfid(); // RFID só é processado com a porta aberta
 }
 ```
 
@@ -123,7 +129,7 @@ void loop() {
 | Módulo | Funções | Responsabilidade |
 |---|---|---|
 | **RFID** | `pollRfid`, `pollPacketReader`, `extractTag`, `parsePacket`, `buildTag` | Captura e decodificação de pacotes seriais |
-| **Porta** | `requestDoorOpen`, `requestDoorClose` | Define o ângulo alvo do servo conforme a tag |
+| **Porta e temporizadores** | `updatePir`, `updateDoorTimer`, `requestDoorOpen`, `requestDoorClose` | Controla abertura temporizada, bloqueio por tag e ângulo alvo |
 | **Servo** | `updateServoPosition`, `moveServoOneStep` | Movimento suave não-bloqueante |
 | **Debounce** | `isDebounced`, `rememberProcessedTag` | Evita leituras duplicadas em curto intervalo |
 | **Conversão** | `u16ToString`, `u64ToString`, `nationalToString` | Monta string da tag a partir do pacote binário |
@@ -165,11 +171,15 @@ Exemplo: país `9002` + nacional `000014659` → tag `900200000014659` (Snow).
 | `RFID_RX_PIN` | `2` | Pino de recepção serial do RFID |
 | `RFID_TX_PIN` | `3` | Pino TX reservado pelo `SoftwareSerial` |
 | `SERVO_PIN` | `10` | Pino PWM do servo |
+| `PIR_PIN` | `4` | Entrada digital do PIR (HIGH indica movimento) |
 | `STATUS_LED_PIN` | `LED_BUILTIN` | LED integrado (pino 13 no Nano V3) |
 | `SERVO_OPEN_ANGLE` | `105` | Ângulo com porta aberta |
 | `SERVO_CLOSED_ANGLE` | `0` | Ângulo com porta fechada |
 | `SERVO_STEP` | `2` | Graus movidos por iteração |
 | `SERVO_STEP_INTERVAL_MS` | `20` | Intervalo entre passos do servo (ms) |
+| `MOTION_OPEN_MS` | `120000` | Tempo de abertura renovado por movimento (ms) |
+| `SNOW_OPEN_MS` | `240000` | Tempo de abertura após tag Snow (ms) |
+| `PET_CLOSE_LOCK_MS` | `120000` | Bloqueio do PIR após tag Lilith ou Sophie (ms) |
 | `DEBOUNCE_MS` | `3000` | Tempo de debounce por tag (ms) |
 | `START_BYTE` | `0xAA` | Byte de início do pacote RFID |
 | `END_BYTE` | `0xBB` | Byte de fim do pacote RFID |
@@ -210,7 +220,7 @@ Para adicionar ou alterar uma tag, edite as constantes no início de `comedouro.
 6. Em **Ferramentas → Porta**, selecione a porta correspondente ao Nano.
 7. Clique em **Verificar** (✓) para compilar e confirmar que não há erros.
 8. Com a alimentação externa de 5 V do Nano ainda desconectada, clique em **Carregar** (→) para enviar o firmware.
-9. Desconecte o USB, reconecte a alimentação externa de 5 V e ligue o módulo. A porta deve iniciar **fechada** (servo em 0°). Aproxime a tag da Snow para testar a abertura.
+9. Conecte a saída digital do PIR ao D4, com GND comum e alimentação conforme o módulo. Desconecte o USB, reconecte a alimentação externa de 5 V e ligue o módulo. A porta deve iniciar **fechada** (servo em 0°); movimento deve abri-la por 2 minutos.
 
 > As bibliotecas `SoftwareSerial` e `Servo` fazem parte do pacote **Arduino AVR Boards** usado pelo Nano; não é necessário instalar bibliotecas adicionais.
 

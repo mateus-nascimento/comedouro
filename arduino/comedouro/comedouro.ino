@@ -10,6 +10,7 @@
 // =====================================================
 constexpr byte RFID_RX_PIN = 2;
 constexpr byte RFID_TX_PIN = 3;      // Não utilizado, exigido pelo SoftwareSerial
+constexpr byte PIR_PIN = 4;
 constexpr byte SERVO_PIN = 10;
 constexpr byte STATUS_LED_PIN = LED_BUILTIN;
 
@@ -21,6 +22,9 @@ constexpr int SERVO_CLOSED_ANGLE = 0;
 
 constexpr int SERVO_STEP = 2;
 constexpr unsigned long SERVO_STEP_INTERVAL_MS = 20;
+constexpr unsigned long MOTION_OPEN_MS = 120000UL;
+constexpr unsigned long SNOW_OPEN_MS = 240000UL;
+constexpr unsigned long PET_CLOSE_LOCK_MS = 120000UL;
 
 // =====================================================
 // Configuração RFID
@@ -52,6 +56,9 @@ Servo doorServo;
 // Estado da Porta
 // =====================================================
 bool doorOpen = false;
+unsigned long openUntil = 0;
+unsigned long pirLockUntil = 0;
+bool previousPirState = false;
 
 // =====================================================
 // Estado do Servo
@@ -94,6 +101,7 @@ void setup()
     
     pinMode(STATUS_LED_PIN, OUTPUT);
     digitalWrite(STATUS_LED_PIN, LOW);
+    pinMode(PIR_PIN, INPUT);
 
     rfidSerial.begin(9600);
 
@@ -103,8 +111,44 @@ void setup()
 
 void loop()
 {
+    updatePir();
+    updateDoorTimer();
     updateServoPosition();
-    pollRfid();
+    if (doorOpen)
+    {
+        pollRfid();
+    }
+}
+
+void updatePir()
+{
+    const bool pirActive = digitalRead(PIR_PIN) == HIGH;
+    const unsigned long now = millis();
+
+    // Conta uma detecção por transição LOW->HIGH, sem renovar enquanto o PIR
+    // mantém a saída HIGH. Uma nova transição durante a abertura renova 2 min.
+    if (pirActive && !previousPirState && !isTimeActive(now, pirLockUntil))
+    {
+        requestDoorOpen();
+        openUntil = now + MOTION_OPEN_MS;
+    }
+
+    previousPirState = pirActive;
+}
+
+bool isTimeActive(unsigned long now, unsigned long deadline)
+{
+    return deadline != 0 && static_cast<long>(deadline - now) > 0;
+}
+
+void updateDoorTimer()
+{
+    const unsigned long now = millis();
+    if (doorOpen && openUntil != 0 && !isTimeActive(now, openUntil))
+    {
+        openUntil = 0;
+        requestDoorClose();
+    }
 }
 
 // =====================================================
@@ -146,23 +190,15 @@ void handleDetectedTag(const char *tag)
     // Se já estiver totalmente aberta, não faz nada.
     if (strcmp(tag, TAG_SNOW) == 0)
     {
-        if (isDoorAtOpenPosition())
-        {
-            digitalWrite(STATUS_LED_PIN, LOW);
-            return;
-        }
         requestDoorOpen();
+        openUntil = millis() + SNOW_OPEN_MS;
     }
     else
     {
-        // Lilith e Sophie apenas fecham.
-        // Se já estiver totalmente fechada, não faz nada.
-        if (isDoorAtClosedPosition())
-        {
-            digitalWrite(STATUS_LED_PIN, LOW);
-            return;
-        }
+        // Lilith e Sophie fecham e bloqueiam novas aberturas por movimento.
         requestDoorClose();
+        openUntil = 0;
+        pirLockUntil = millis() + PET_CLOSE_LOCK_MS;
     }
 
     digitalWrite(STATUS_LED_PIN, LOW);
@@ -186,34 +222,12 @@ bool isDoorAtClosedPosition()
 
 void requestDoorOpen()
 {
-    if (isDoorAtOpenPosition())
-    {
-        doorOpen = true;
-        return;
-    }
-
-    if (doorOpen && targetServoAngle == SERVO_OPEN_ANGLE)
-    {
-        return;
-    }
-
     targetServoAngle = SERVO_OPEN_ANGLE;
     doorOpen = true;
 }
 
 void requestDoorClose()
 {
-    if (isDoorAtClosedPosition())
-    {
-        doorOpen = false;
-        return;
-    }
-
-    if (!doorOpen && targetServoAngle == SERVO_CLOSED_ANGLE)
-    {
-        return;
-    }
-
     targetServoAngle = SERVO_CLOSED_ANGLE;
     doorOpen = false;
 }
